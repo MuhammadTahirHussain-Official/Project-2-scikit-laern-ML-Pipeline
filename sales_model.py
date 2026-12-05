@@ -51,10 +51,6 @@ start_time = time.time()
 # =====================================================================================
 # 0. SETTINGS
 # =====================================================================================
-DATA_FOLDER = Path(__file__).resolve().parent / "files"
-TEST_START = "2017-06-01"        # everything from this date on is the test set (about 2.5 months)
-TRAIN_FROM = "2015-01-01"        # chosen on a validation period inside training (see the top of this file)
-NEAR_BEST = 0.01                 # settings this close to the best validation RMSLE count as equally good
 RANDOM_STATE = 42
 
 # =====================================================================================
