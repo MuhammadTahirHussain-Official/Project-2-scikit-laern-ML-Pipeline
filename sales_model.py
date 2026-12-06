@@ -1,56 +1,33 @@
 """
-Store Sales: merge the data, prepare it, and train a model that predicts DAILY SALES.
+Store Sales: merge the five Kaggle files and build the features for a DAILY SALES model.
 
-WHAT THE MODEL PREDICTS (the original Kaggle problem)
-    For one store, one product family and one day: how many units will be sold?
-    Example: Store 44, Beverages, 20 June 2017 -> about 9,200 units.
-    This is regression: the answer is a number, not a yes/no.
-
-    The model learns log(1 + sales) instead of sales. Sales are very skewed (most rows sell a
-    little, a few sell a lot), and the log keeps the big rows from dominating. Predictions are
-    turned back into units at the end. This is also how the Kaggle competition scores (RMSLE).
+WHAT THIS CODE PRODUCES
+    df          one row per date, store and product family, with all features
+    features    the list of input columns for the model
+    sales_log   the target column: log(1 + units sold that day)
+    preprocessing  a ColumnTransformer to put at the start of a scikit-learn Pipeline
 
 NO PAST-SALES FEATURES
-    The model does not use past sales (no lags, no rolling averages). It predicts a day's sales
-    only from what describes that day: the store, the product, the date, holidays, promotions
-    and the oil price.
+    No lags and no rolling averages. Each row is described only by its store, product, date,
+    holidays, promotions and the oil price.
 
-HOW DATA LEAKAGE IS PREVENTED (the most important part)
-    1. The test set is the LAST months of data, not random rows. The model never sees the future.
-    2. The day's own sales and transactions are never used as inputs. Transactions are counted
-       at the same time as sales, so they would almost give the answer away.
-    3. Oil: weekend gaps are filled only from the past (last known price copied forward).
-    4. The "usual level" of each store and product (target encoding) is learned inside the
-       Pipeline, from training rows only, and with internal cross-fitting so a row never sees
-       its own sales.
-    5. Missing-value filling and encoding sit inside the Pipeline, so they learn only from the
-       rows they are trained on (inside every cross-validation fold too).
-    6. Cross-validation uses TimeSeriesSplit: always train on the past, validate on the future.
-
+DATA LEAKAGE RULES (keep them when you continue)
+    1. Split train and test BY DATE (test = the last period), never at random.
+    2. Never use the day's own sales or transactions as inputs. Transactions are counted at
+       the same time as sales, so they would almost give the answer away.
+    3. Oil gaps are filled only from the past (last known price copied forward).
+    4. Fit "preprocessing" only on training rows: put it inside a Pipeline with the model.
+    5. Use TimeSeriesSplit for cross-validation (train on the past, validate on the future).
 """
-import time
-import warnings
 from pathlib import Path
 
-import joblib
-import matplotlib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OrdinalEncoder, TargetEncoder
 
-
-matplotlib.use("Agg")  # save the pictures to files, no window needed
-import matplotlib.pyplot as plt  # noqa: E402
-
-warnings.filterwarnings("ignore")
-start_time = time.time()
-
-# =====================================================================================
-# 0. SETTINGS
-# =====================================================================================
+DATA_FOLDER = Path(__file__).resolve().parent / "files"   # folder with the five Kaggle CSV files
 RANDOM_STATE = 42
 
 # =====================================================================================
@@ -74,7 +51,7 @@ print("2. Merging ...")
 rows_before = len(train)
 stores = stores.rename(columns={"type": "store_type"})
 df = train.merge(stores, on="store_nbr", how="left", validate="many_to_one")
-df = df.merge(transactions, on=["date", "store_nbr"], how="left", validate="many_to_one")
+df = df.merge(transactions, on=["date", "store_nbr"], how="left", validate="many_to_one")  # kept for analysis, NOT a model input
 
 # Oil: weekends have no price. Copy the last known price FORWARD (only the past is used).
 all_days = pd.DataFrame({"date": pd.date_range(oil["date"].min(), df["date"].max())})
@@ -83,25 +60,29 @@ oil["oil_price"] = oil["dcoilwtico"].ffill()
 df = df.merge(oil[["date", "oil_price"]], on="date", how="left", validate="many_to_one")
 
 # Holidays: turn the holiday list into simple 0/1 columns.
-# A holiday that was moved to another day ("transferred") is a normal day.
-# "Work Day" is an extra working day, so it is not a holiday.
+# A holiday moved to another day ("transferred") is a normal day.
+# "Work Day" is an extra working day and "Event" is handled separately, so neither counts as a holiday.
 real_holidays = holidays[(holidays["transferred"] == False) & (holidays["type"] != "Work Day") & (holidays["type"] != "Event")]  # noqa: E712
 
+# National holidays apply to every store
 national_days = real_holidays[real_holidays["locale"] == "National"]["date"].unique()
 df["is_national_holiday"] = df["date"].isin(national_days).astype(int)
 
+# Regional holidays apply to the stores in that state
 regional = real_holidays[real_holidays["locale"] == "Regional"][["date", "locale_name"]].drop_duplicates()
 regional = regional.rename(columns={"locale_name": "state"})
 regional["is_regional_holiday"] = 1
 df = df.merge(regional, on=["date", "state"], how="left", validate="many_to_one")
 df["is_regional_holiday"] = df["is_regional_holiday"].fillna(0).astype(int)
 
+# Local holidays apply to the stores in that city
 local = real_holidays[real_holidays["locale"] == "Local"][["date", "locale_name"]].drop_duplicates()
 local = local.rename(columns={"locale_name": "city"})
 local["is_local_holiday"] = 1
 df = df.merge(local, on=["date", "city"], how="left", validate="many_to_one")
 df["is_local_holiday"] = df["is_local_holiday"].fillna(0).astype(int)
 
+# Events (for example sports events) and extra working days
 event_days = holidays[holidays["type"] == "Event"]["date"].unique()
 df["is_event"] = df["date"].isin(event_days).astype(int)
 work_days = holidays[holidays["type"] == "Work Day"]["date"].unique()
@@ -119,13 +100,15 @@ print("3. Building features ...")
 df["year"] = df["date"].dt.year
 df["month"] = df["date"].dt.month
 df["day"] = df["date"].dt.day
-df["day_of_week"] = df["date"].dt.dayofweek
+df["day_of_week"] = df["date"].dt.dayofweek                      # 0 = Monday, 6 = Sunday
 df["day_of_year"] = df["date"].dt.dayofyear
 df["week_of_year"] = df["date"].dt.isocalendar().week.astype(int)
-df["days_since_start"] = (df["date"] - df["date"].min()).dt.days   # lets the model follow the slow growth in sales
+df["days_since_start"] = (df["date"] - df["date"].min()).dt.days  # lets a model follow the slow growth in sales
 df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
-df["is_payday"] = ((df["day"] == 15) | df["date"].dt.is_month_end).astype(int)
+df["is_payday"] = ((df["day"] == 15) | df["date"].dt.is_month_end).astype(int)   # public wages: 15th and month end
 df["is_month_start"] = df["date"].dt.is_month_start.astype(int)
+
+# Days until the next Christmas (sales build up in December)
 christmas = pd.to_datetime(df["year"].astype(str) + "-12-25")
 df["days_to_christmas"] = (christmas - df["date"]).dt.days
 df.loc[df["days_to_christmas"] < 0, "days_to_christmas"] = df["days_to_christmas"] + 365
@@ -133,31 +116,27 @@ df.loc[df["days_to_christmas"] < 0, "days_to_christmas"] = df["days_to_christmas
 # The April 2016 earthquake: a known event in the calendar
 df["is_earthquake_period"] = ((df["date"] >= "2016-04-16") & (df["date"] <= "2016-05-16")).astype(int)
 
-# Promotions are planned in advance
+# Promotions are planned in advance, so the same day's value is allowed
 df["promo_log"] = np.log1p(df["onpromotion"])
 
-# One label for each store and product, e.g. "44_BEVERAGES". The pipeline turns it into that
-# pair's usual sales level, learned from training rows only (target encoding).
+# One label for each store and product, e.g. "44_BEVERAGES". The preprocessing below turns it
+# into that pair's usual sales level, learned from training rows only (target encoding).
 df["store_family"] = df["store_nbr"].astype(str) + "_" + df["family"].astype(str)
 
 # =====================================================================================
-# 4. THE TARGET: DAILY UNITS SOLD (learned as log(1 + sales))
+# 4. THE TARGET: DAILY UNITS SOLD, as log(1 + sales)
+#    Sales are very skewed; the log keeps the few huge days from dominating.
+#    Turn predictions back into units with np.expm1(prediction).
 # =====================================================================================
 print("4. Building the target ...")
 df["sales_log"] = np.log1p(df["sales"])
 
-# A product that never sold at a store in the training period is always 0, which is too easy
-# to predict. Those rows are removed so they cannot make the scores look better than they are.
-max_train_sales = df[df["date"] < TEST_START].groupby(["store_nbr", "family"], observed=True)["sales"].max()
-max_train_sales = max_train_sales.rename("max_train_sales").reset_index()
-df = df.merge(max_train_sales, on=["store_nbr", "family"], how="left", validate="many_to_one")
-never_sold = df["max_train_sales"] == 0
-print(f"   removed {never_sold.sum():,} rows of store-families that never sold in the training period")
-df = df[~never_sold]
+# Time order: needed for a date-based split and for TimeSeriesSplit
+df = df.sort_values(["date", "store_nbr", "family"]).reset_index(drop=True)
 
-df = df[df["date"] >= TRAIN_FROM]
-df = df.sort_values(["date", "store_nbr", "family"]).reset_index(drop=True)  # time order for TimeSeriesSplit
-
+# =====================================================================================
+# 5. FEATURE LISTS
+# =====================================================================================
 categorical_features = ["store_nbr", "family", "city", "state", "store_type", "cluster"]
 numeric_features = ["onpromotion", "promo_log", "year", "month", "day", "day_of_week", "day_of_year", "week_of_year",
                     "days_since_start", "is_weekend", "is_payday", "is_month_start", "days_to_christmas",
@@ -167,14 +146,14 @@ pair_feature = ["store_family"]
 features = categorical_features + numeric_features + pair_feature
 for column in categorical_features + pair_feature:
     df[column] = df[column].astype(str)
-
+print(f"   {len(df):,} rows, {len(features)} features, target: sales_log")
 
 # =====================================================================================
-# 6. PIPELINE: PREPROCESSING + MODEL IN ONE OBJECT
-#    numbers    -> missing values filled with the median
-#    categories -> number codes
-#    store_family -> that pair's usual (average log) sales, learned from training rows only
-#    Inside cross-validation the whole pipeline is re-fitted on each training fold.
+# 6. PREPROCESSING (put it as the first step of a Pipeline, so it is fitted on training rows only)
+#    numbers      -> missing values filled with the median
+#    categories   -> number codes
+#    store_family -> that pair's usual (average log) sales; TargetEncoder cross-fits inside
+#                    the training rows, so a row never sees its own sales
 # =====================================================================================
 preprocessing = ColumnTransformer([
     ("numbers", SimpleImputer(strategy="median"), numeric_features),
