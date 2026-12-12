@@ -3,3 +3,4 @@ files/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+KAGGLE_API_KEY_FOR_PFAI_PROJECTS.txt
